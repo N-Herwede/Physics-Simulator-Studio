@@ -15,18 +15,31 @@
       k: 20,
       damping: 0.6,
       restLength: 2,
+      cubicK: 6,
+      friction: 0.4,
+      driveAmp: 0,
+      driveFreq: 0.5,
     },
     controls: [
       { key: "mass", label: "Mass", min: 0.5, max: 5, step: 0.1, unit: "kg" },
       { key: "k", label: "Spring k", min: 5, max: 40, step: 1, unit: "N/m" },
       { key: "damping", label: "Damping", min: 0, max: 2, step: 0.05, unit: "N*s/m" },
       { key: "restLength", label: "Rest length", min: 1, max: 3, step: 0.1, unit: "m" },
+      { key: "cubicK", label: "Nonlinear k3", min: 0, max: 20, step: 0.5, unit: "N/m^3" },
+      { key: "friction", label: "Coulomb friction", min: 0, max: 4, step: 0.1, unit: "N" },
+      { key: "driveAmp", label: "Drive amplitude", min: 0, max: 20, step: 0.5, unit: "N" },
+      { key: "driveFreq", label: "Drive freq", min: 0.1, max: 2.5, step: 0.05, unit: "Hz" },
     ],
     state: {
       x: 2.6,
       v: 0,
       a: 0,
       springForce: 0,
+      dampingForce: 0,
+      frictionForce: 0,
+      driveForce: 0,
+      energy: 0,
+      time: 0,
       dragging: false,
     },
     reset() {
@@ -34,6 +47,11 @@
       this.state.v = 0;
       this.state.a = 0;
       this.state.springForce = 0;
+      this.state.dampingForce = 0;
+      this.state.frictionForce = 0;
+      this.state.driveForce = 0;
+      this.state.energy = 0;
+      this.state.time = 0;
       this.state.dragging = false;
     },
     update(dt) {
@@ -41,15 +59,49 @@
         this.state.a = 0;
         return;
       }
-      const displacement = this.state.x - this.params.restLength;
-      const springForce = -this.params.k * displacement;
-      const dampingForce = -this.params.damping * this.state.v;
-      const force = springForce + dampingForce;
-      const a = force / this.params.mass;
-      this.state.v += a * dt;
-      this.state.x += this.state.v * dt;
-      this.state.a = a;
-      this.state.springForce = springForce;
+      const substeps = 3;
+      const step = dt / substeps;
+      for (let i = 0; i < substeps; i += 1) {
+        const displacement = this.state.x - this.params.restLength;
+        const springForce =
+          -this.params.k * displacement - this.params.cubicK * Math.pow(displacement, 3);
+        const dampingForce = -this.params.damping * this.state.v;
+        const driveForce =
+          this.params.driveAmp * Math.sin(this.state.time * this.params.driveFreq * Math.PI * 2);
+        const forceWithoutFriction = springForce + dampingForce + driveForce;
+        const speed = Math.abs(this.state.v);
+        let frictionForce = 0;
+        if (speed < 0.015 && Math.abs(forceWithoutFriction) <= this.params.friction) {
+          frictionForce = -forceWithoutFriction;
+          this.state.v = 0;
+        } else {
+          const oppose =
+            speed > 0.0001
+              ? -Math.sign(this.state.v)
+              : -Math.sign(forceWithoutFriction || 1);
+          frictionForce = oppose * this.params.friction;
+        }
+        const force = forceWithoutFriction + frictionForce;
+        const a = force / this.params.mass;
+        this.state.v += a * step;
+        this.state.x += this.state.v * step;
+        this.state.x = clamp(this.state.x, 0.3, 4.2);
+        if (this.state.x === 0.3 || this.state.x === 4.2) {
+          this.state.v *= -0.15;
+        }
+        const elasticDisp = this.state.x - this.params.restLength;
+        const kineticEnergy = 0.5 * this.params.mass * this.state.v * this.state.v;
+        const springEnergy =
+          0.5 * this.params.k * elasticDisp * elasticDisp +
+          0.25 * this.params.cubicK * Math.pow(elasticDisp, 4);
+        this.state.a = a;
+        this.state.springForce = springForce;
+        this.state.dampingForce = dampingForce;
+        this.state.frictionForce = frictionForce;
+        this.state.driveForce = driveForce;
+        this.state.energy = kineticEnergy + springEnergy;
+        this.state.time += step;
+      }
     },
     render(ctx2d, dims) {
       const view = makeView(dims.x + dims.width * 0.25, dims.y + dims.height * 0.6, 80);
@@ -90,6 +142,8 @@
       ctx2d.fill();
 
       drawForceArrow(view, massPos, { x: this.state.springForce, y: 0 }, "#1f4e5f", 0.04, 80);
+      drawForceArrow(view, massPos, { x: this.state.driveForce, y: 0 }, "#5a8f7b", 0.04, 80);
+      drawForceArrow(view, massPos, { x: this.state.frictionForce, y: 0 }, "#c4714c", 0.04, 80);
       return view;
     },
     getData() {
@@ -98,7 +152,8 @@
         { label: "Velocity x", value: this.state.v, unit: "m/s" },
         { label: "Acceleration x", value: this.state.a, unit: "m/s^2" },
         { label: "Spring force", value: this.state.springForce, unit: "N" },
-        { label: "Mass", value: this.params.mass, unit: "kg" },
+        { label: "Drive force", value: this.state.driveForce, unit: "N" },
+        { label: "Total energy", value: this.state.energy, unit: "J" },
       ];
     },
     onPointerDown(info) {
@@ -126,8 +181,15 @@
       drag: 0.12,
       restitution: 0.65,
       launchScale: 3,
+      windX: 0,
+      spin: 0,
+      magnus: 0.08,
+      rollingFriction: 0.9,
       wallEnabled: true,
       obstacleEnabled: true,
+      obstacleMotion: false,
+      obstacleAmp: 0.5,
+      obstacleFreq: 0.4,
     },
     controls: [
       { key: "mass", label: "Mass", min: 0.5, max: 4, step: 0.1, unit: "kg" },
@@ -135,14 +197,35 @@
       { key: "drag", label: "Air drag", min: 0, max: 0.4, step: 0.01, unit: "N*s^2/m^2" },
       { key: "restitution", label: "Restitution", min: 0, max: 0.9, step: 0.05, unit: "" },
       { key: "launchScale", label: "Launch scale", min: 1, max: 6, step: 0.1, unit: "m/s per m" },
+      { key: "windX", label: "Wind X", min: -8, max: 8, step: 0.2, unit: "m/s" },
+      { key: "spin", label: "Spin", min: -60, max: 60, step: 1, unit: "rad/s" },
+      { key: "magnus", label: "Magnus coeff", min: 0, max: 0.2, step: 0.01, unit: "" },
+      {
+        key: "rollingFriction",
+        label: "Rolling friction",
+        min: 0,
+        max: 4,
+        step: 0.1,
+        unit: "1/s",
+      },
       { key: "wallEnabled", label: "Wall", type: "toggle", onLabel: "On", offLabel: "Off" },
       { key: "obstacleEnabled", label: "Obstacle", type: "toggle", onLabel: "On", offLabel: "Off" },
+      {
+        key: "obstacleMotion",
+        label: "Moving obstacle",
+        type: "toggle",
+        onLabel: "On",
+        offLabel: "Off",
+      },
+      { key: "obstacleAmp", label: "Obstacle amp", min: 0, max: 1.5, step: 0.05, unit: "m" },
+      { key: "obstacleFreq", label: "Obstacle freq", min: 0.1, max: 1.2, step: 0.05, unit: "Hz" },
     ],
     state: {
       pos: vec(1, 1),
       vel: vec(6.5, 7),
       acc: vec(0, 0),
       dragForce: vec(0, 0),
+      magnusForce: vec(0, 0),
       trail: [],
       aiming: false,
       aimStart: null,
@@ -150,15 +233,22 @@
       wallX: 7.2,
       wallHeight: 4,
       obstacle: { x: 5.6, y: 1.6, w: 1.6, h: 1 },
+      obstacleBaseY: 1.6,
       draggingObstacle: false,
       draggingWall: false,
       dragOffset: vec(0, 0),
+      time: 0,
+      maxHeight: 1,
+      bounceCount: 0,
+      flightTime: 0,
+      grounded: false,
     },
     reset() {
       this.state.pos = vec(1, 1);
       this.state.vel = vec(6.5, 7);
       this.state.acc = vec(0, 0);
       this.state.dragForce = vec(0, 0);
+      this.state.magnusForce = vec(0, 0);
       this.state.trail = [];
       this.state.aiming = false;
       this.state.aimStart = null;
@@ -166,93 +256,145 @@
       this.state.wallX = 7.2;
       this.state.wallHeight = 4;
       this.state.obstacle = { x: 5.6, y: 1.6, w: 1.6, h: 1 };
+      this.state.obstacleBaseY = 1.6;
       this.state.draggingObstacle = false;
       this.state.draggingWall = false;
       this.state.dragOffset = vec(0, 0);
+      this.state.time = 0;
+      this.state.maxHeight = this.state.pos.y;
+      this.state.bounceCount = 0;
+      this.state.flightTime = 0;
+      this.state.grounded = false;
     },
     update(dt) {
+      this.state.time += dt;
+      if (this.params.obstacleEnabled && this.params.obstacleMotion && !this.state.draggingObstacle) {
+        this.state.obstacle.y =
+          this.state.obstacleBaseY +
+          this.params.obstacleAmp * Math.sin(this.state.time * this.params.obstacleFreq * Math.PI * 2);
+        this.state.obstacle.y = clamp(this.state.obstacle.y, this.state.obstacle.h / 2, 5.5);
+      }
       if (this.state.aiming || this.state.draggingObstacle || this.state.draggingWall) {
         this.state.acc = vec(0, 0);
         return;
       }
+
       const ballRadius = 0.2;
-      const prevPos = vec(this.state.pos.x, this.state.pos.y);
-      const speed = length(this.state.vel);
-      const dragMag = this.params.drag * speed * speed;
-      const drag = speed > 0 ? scale(this.state.vel, -dragMag / speed) : vec(0, 0);
-      const gravity = vec(0, -this.params.mass * this.params.gravity);
-      const netForce = add(gravity, drag);
-      const acc = scale(netForce, 1 / this.params.mass);
+      const substeps = 3;
+      const step = dt / substeps;
 
-      this.state.vel.x += acc.x * dt;
-      this.state.vel.y += acc.y * dt;
-      this.state.pos.x += this.state.vel.x * dt;
-      this.state.pos.y += this.state.vel.y * dt;
-      this.state.acc = acc;
-      this.state.dragForce = drag;
+      for (let i = 0; i < substeps; i += 1) {
+        const prevPos = vec(this.state.pos.x, this.state.pos.y);
+        const windVel = vec(this.params.windX, 0);
+        const relVel = sub(this.state.vel, windVel);
+        const relSpeed = length(relVel);
+        const dragMag = this.params.drag * relSpeed * relSpeed;
+        const drag = relSpeed > 0 ? scale(relVel, -dragMag / relSpeed) : vec(0, 0);
+        const magnusDir = relSpeed > 0 ? vec(-relVel.y / relSpeed, relVel.x / relSpeed) : vec(0, 0);
+        const magnus = scale(magnusDir, this.params.magnus * this.params.spin * relSpeed);
+        const gravity = vec(0, -this.params.mass * this.params.gravity);
+        const netForce = add(add(gravity, drag), magnus);
+        const acc = scale(netForce, 1 / this.params.mass);
 
-      if (this.params.wallEnabled) {
-        const wallX = this.state.wallX;
-        const wallTop = this.state.wallHeight;
-        if (this.state.pos.y >= 0 && this.state.pos.y <= wallTop) {
-          const crossedFromLeft =
-            prevPos.x + ballRadius <= wallX && this.state.pos.x + ballRadius > wallX;
-          const crossedFromRight =
-            prevPos.x - ballRadius >= wallX && this.state.pos.x - ballRadius < wallX;
-          if (crossedFromLeft) {
-            this.state.pos.x = wallX - ballRadius;
-            if (this.state.vel.x > 0) {
-              this.state.vel.x = -this.state.vel.x * this.params.restitution;
-            }
-          } else if (crossedFromRight) {
-            this.state.pos.x = wallX + ballRadius;
-            if (this.state.vel.x < 0) {
-              this.state.vel.x = -this.state.vel.x * this.params.restitution;
-            }
-          } else if (
-            this.state.pos.x + ballRadius > wallX &&
-            this.state.pos.x - ballRadius < wallX
-          ) {
-            const wasLeft = prevPos.x <= wallX;
-            this.state.pos.x = wasLeft ? wallX - ballRadius : wallX + ballRadius;
-            if (wasLeft && this.state.vel.x > 0) {
-              this.state.vel.x = -this.state.vel.x * this.params.restitution;
-            } else if (!wasLeft && this.state.vel.x < 0) {
-              this.state.vel.x = -this.state.vel.x * this.params.restitution;
+        this.state.vel.x += acc.x * step;
+        this.state.vel.y += acc.y * step;
+        this.state.pos.x += this.state.vel.x * step;
+        this.state.pos.y += this.state.vel.y * step;
+        this.state.acc = acc;
+        this.state.dragForce = drag;
+        this.state.magnusForce = magnus;
+
+        let collided = false;
+        if (this.params.wallEnabled) {
+          const wallX = this.state.wallX;
+          const wallTop = this.state.wallHeight;
+          if (this.state.pos.y >= 0 && this.state.pos.y <= wallTop) {
+            const crossedFromLeft =
+              prevPos.x + ballRadius <= wallX && this.state.pos.x + ballRadius > wallX;
+            const crossedFromRight =
+              prevPos.x - ballRadius >= wallX && this.state.pos.x - ballRadius < wallX;
+            if (crossedFromLeft) {
+              this.state.pos.x = wallX - ballRadius;
+              if (this.state.vel.x > 0) {
+                this.state.vel.x = -this.state.vel.x * this.params.restitution;
+                collided = true;
+              }
+            } else if (crossedFromRight) {
+              this.state.pos.x = wallX + ballRadius;
+              if (this.state.vel.x < 0) {
+                this.state.vel.x = -this.state.vel.x * this.params.restitution;
+                collided = true;
+              }
+            } else if (
+              this.state.pos.x + ballRadius > wallX &&
+              this.state.pos.x - ballRadius < wallX
+            ) {
+              const wasLeft = prevPos.x <= wallX;
+              this.state.pos.x = wasLeft ? wallX - ballRadius : wallX + ballRadius;
+              if (wasLeft && this.state.vel.x > 0) {
+                this.state.vel.x = -this.state.vel.x * this.params.restitution;
+                collided = true;
+              } else if (!wasLeft && this.state.vel.x < 0) {
+                this.state.vel.x = -this.state.vel.x * this.params.restitution;
+                collided = true;
+              }
             }
           }
         }
-      }
 
-      if (this.params.obstacleEnabled) {
-        const obstacle = this.state.obstacle;
-        const halfW = obstacle.w / 2;
-        const halfH = obstacle.h / 2;
-        const dx = this.state.pos.x - obstacle.x;
-        const dy = this.state.pos.y - obstacle.y;
-        const overlapX = halfW + ballRadius - Math.abs(dx);
-        const overlapY = halfH + ballRadius - Math.abs(dy);
-        if (overlapX > 0 && overlapY > 0) {
-          if (overlapX < overlapY) {
-            this.state.pos.x += Math.sign(dx) * overlapX;
-            this.state.vel.x = -this.state.vel.x * this.params.restitution;
-          } else {
-            this.state.pos.y += Math.sign(dy) * overlapY;
+        if (this.params.obstacleEnabled) {
+          const obstacle = this.state.obstacle;
+          const halfW = obstacle.w / 2;
+          const halfH = obstacle.h / 2;
+          const dx = this.state.pos.x - obstacle.x;
+          const dy = this.state.pos.y - obstacle.y;
+          const overlapX = halfW + ballRadius - Math.abs(dx);
+          const overlapY = halfH + ballRadius - Math.abs(dy);
+          if (overlapX > 0 && overlapY > 0) {
+            if (overlapX < overlapY) {
+              this.state.pos.x += Math.sign(dx || 1) * overlapX;
+              this.state.vel.x = -this.state.vel.x * this.params.restitution;
+            } else {
+              this.state.pos.y += Math.sign(dy || 1) * overlapY;
+              this.state.vel.y = -this.state.vel.y * this.params.restitution;
+            }
+            collided = true;
+          }
+        }
+
+        const wasGrounded = this.state.grounded;
+        let groundedNow = false;
+        if (this.state.pos.y < ballRadius) {
+          this.state.pos.y = ballRadius;
+          groundedNow = true;
+          if (this.state.vel.y < 0) {
             this.state.vel.y = -this.state.vel.y * this.params.restitution;
+            this.state.vel.x *= 0.88;
+          }
+          const rollingAtten = Math.max(0, 1 - this.params.rollingFriction * step);
+          this.state.vel.x *= rollingAtten;
+          if (Math.abs(this.state.vel.x) < 0.03) {
+            this.state.vel.x = 0;
+          }
+          if (Math.abs(this.state.vel.y) < 0.2) {
+            this.state.vel.y = 0;
           }
         }
-      }
-
-      if (this.state.pos.y < ballRadius) {
-        this.state.pos.y = ballRadius;
-        if (this.state.vel.y < 0) {
-          this.state.vel.y = -this.state.vel.y * this.params.restitution;
-          this.state.vel.x *= 0.85;
+        if (groundedNow && !wasGrounded) {
+          this.state.bounceCount += 1;
+        }
+        if (collided) {
+          this.state.bounceCount += 1;
+        }
+        this.state.grounded = groundedNow;
+        this.state.maxHeight = Math.max(this.state.maxHeight, this.state.pos.y);
+        if (length(this.state.vel) > 0.05 || this.state.pos.y > ballRadius + 0.02) {
+          this.state.flightTime += step;
         }
       }
 
       this.state.trail.push({ x: this.state.pos.x, y: this.state.pos.y });
-      if (this.state.trail.length > 140) {
+      if (this.state.trail.length > 180) {
         this.state.trail.shift();
       }
     },
@@ -317,6 +459,13 @@
       const gravityForce = vec(0, -this.params.mass * this.params.gravity);
       drawForceArrow(view, this.state.pos, gravityForce, "#1f4e5f", 0.03, 70);
       drawForceArrow(view, this.state.pos, this.state.dragForce, "#c4714c", 0.03, 70);
+      drawForceArrow(view, this.state.pos, this.state.magnusForce, "#5a8f7b", 0.06, 70);
+
+      if (Math.abs(this.params.windX) > 0.05) {
+        const windOrigin = { x: 0.9, y: 4.9 };
+        const windVec = { x: this.params.windX * 4, y: 0 };
+        drawForceArrow(view, windOrigin, windVec, "rgba(31, 78, 95, 0.45)", 0.2, 60);
+      }
 
       if (this.state.aiming && this.state.aimCurrent) {
         const start = view.toScreen(this.state.pos);
@@ -326,13 +475,16 @@
       return view;
     },
     getData() {
+      const speed = length(this.state.vel);
+      const kinetic = 0.5 * this.params.mass * speed * speed;
       return [
         { label: "Position x", value: this.state.pos.x, unit: "m" },
         { label: "Height", value: this.state.pos.y, unit: "m" },
-        { label: "Speed", value: length(this.state.vel), unit: "m/s" },
-        { label: "Acceleration", value: length(this.state.acc), unit: "m/s^2" },
-        { label: "Drag force", value: length(this.state.dragForce), unit: "N" },
-        { label: "Mass", value: this.params.mass, unit: "kg" },
+        { label: "Speed", value: speed, unit: "m/s" },
+        { label: "Kinetic energy", value: kinetic, unit: "J" },
+        { label: "Max height", value: this.state.maxHeight, unit: "m" },
+        { label: "Flight time", value: this.state.flightTime, unit: "s" },
+        { label: "Bounces", value: this.state.bounceCount, unit: "" },
       ];
     },
     onPointerDown(info) {
@@ -377,6 +529,7 @@
         const halfH = obstacle.h / 2;
         obstacle.x = clamp(info.world.x - this.state.dragOffset.x, 1 + halfW, 11 - halfW);
         obstacle.y = clamp(info.world.y - this.state.dragOffset.y, halfH, 5.5);
+        this.state.obstacleBaseY = obstacle.y;
         return;
       }
       if (this.state.draggingWall) {
@@ -388,6 +541,10 @@
         const launchVec = sub(this.state.aimCurrent, this.state.aimStart);
         this.state.vel = scale(launchVec, this.params.launchScale);
         this.state.trail = [];
+        this.state.maxHeight = this.state.pos.y;
+        this.state.bounceCount = 0;
+        this.state.flightTime = 0;
+        this.state.grounded = false;
       }
       this.state.aiming = false;
       this.state.draggingObstacle = false;
@@ -781,22 +938,32 @@
     params: {
       mass: 0.8,
       stiffness: 80,
+      braceStiffness: 36,
       damping: 1.2,
       load: 20,
+      movingLoad: true,
+      loadSpeed: 0.7,
     },
     controls: [
       { key: "mass", label: "Node mass", min: 0.4, max: 2, step: 0.1, unit: "kg" },
       { key: "stiffness", label: "Stiffness", min: 30, max: 140, step: 2, unit: "N/m" },
+      { key: "braceStiffness", label: "Brace stiffness", min: 0, max: 90, step: 1, unit: "N/m" },
       { key: "damping", label: "Damping", min: 0, max: 3, step: 0.1, unit: "N*s/m" },
       { key: "load", label: "Center load", min: 0, max: 60, step: 1, unit: "N" },
+      { key: "movingLoad", label: "Moving load", type: "toggle", onLabel: "On", offLabel: "Off" },
+      { key: "loadSpeed", label: "Load speed", min: 0.1, max: 2.4, step: 0.1, unit: "m/s" },
     ],
     state: {
       nodes: [],
       vels: [],
       forces: [],
       rest: [],
+      rest2: [],
       dragIndex: null,
       maxSpring: 0,
+      loadT: 0.5,
+      loadDir: 1,
+      loadPoint: vec(0, 1),
     },
     reset() {
       const count = 9;
@@ -807,6 +974,7 @@
       this.state.vels = [];
       this.state.forces = [];
       this.state.rest = [];
+      this.state.rest2 = [];
       for (let i = 0; i < count; i += 1) {
         this.state.nodes.push(vec(startX + i * step, 1));
         this.state.vels.push(vec(0, 0));
@@ -817,44 +985,100 @@
           this.state.rest.push(length(sub(current, prev)));
         }
       }
+      for (let i = 0; i < count - 2; i += 1) {
+        this.state.rest2.push(length(sub(this.state.nodes[i + 2], this.state.nodes[i])));
+      }
       this.state.dragIndex = null;
+      this.state.maxSpring = 0;
+      this.state.loadT = 0.5;
+      this.state.loadDir = 1;
+      this.state.loadPoint = vec(0, 1);
     },
     update(dt) {
       const count = this.state.nodes.length;
-      const mid = Math.floor(count / 2);
-      this.state.maxSpring = 0;
+      const substeps = 2;
+      const step = dt / substeps;
 
-      for (let i = 0; i < count; i += 1) {
-        this.state.forces[i] = vec(0, -this.params.mass * EARTH_G);
-      }
-      this.state.forces[mid].y -= this.params.load;
+      for (let s = 0; s < substeps; s += 1) {
+        const left = this.state.nodes[0].x;
+        const right = this.state.nodes[count - 1].x;
+        const span = Math.max(right - left, 0.01);
 
-      for (let i = 0; i < count - 1; i += 1) {
-        const a = this.state.nodes[i];
-        const b = this.state.nodes[i + 1];
-        const delta = sub(b, a);
-        const dist = Math.max(length(delta), 0.01);
-        const stretch = dist - this.state.rest[i];
-        const forceMag = this.params.stiffness * stretch;
-        const dir = scale(delta, 1 / dist);
-        const force = scale(dir, forceMag);
-        this.state.forces[i] = add(this.state.forces[i], force);
-        this.state.forces[i + 1] = add(this.state.forces[i + 1], scale(force, -1));
-        this.state.maxSpring = Math.max(this.state.maxSpring, Math.abs(forceMag));
-      }
+        if (this.params.movingLoad) {
+          this.state.loadT += (this.params.loadSpeed * step * this.state.loadDir) / span;
+          if (this.state.loadT > 1) {
+            this.state.loadT = 1;
+            this.state.loadDir = -1;
+          } else if (this.state.loadT < 0) {
+            this.state.loadT = 0;
+            this.state.loadDir = 1;
+          }
+        } else {
+          this.state.loadT = 0.5;
+        }
 
-      for (let i = 0; i < count; i += 1) {
-        this.state.forces[i].x += -this.params.damping * this.state.vels[i].x;
-        this.state.forces[i].y += -this.params.damping * this.state.vels[i].y;
-      }
+        for (let i = 0; i < count; i += 1) {
+          this.state.forces[i] = vec(0, -this.params.mass * EARTH_G);
+        }
 
-      for (let i = 1; i < count - 1; i += 1) {
-        if (this.state.dragIndex === i) continue;
-        const acc = scale(this.state.forces[i], 1 / this.params.mass);
-        this.state.vels[i].x += acc.x * dt;
-        this.state.vels[i].y += acc.y * dt;
-        this.state.nodes[i].x += this.state.vels[i].x * dt;
-        this.state.nodes[i].y += this.state.vels[i].y * dt;
+        const loadX = left + this.state.loadT * span;
+        let loadIndex = 0;
+        while (loadIndex < count - 2 && this.state.nodes[loadIndex + 1].x < loadX) {
+          loadIndex += 1;
+        }
+        const loadNodeA = this.state.nodes[loadIndex];
+        const loadNodeB = this.state.nodes[loadIndex + 1];
+        const segDx = Math.max(loadNodeB.x - loadNodeA.x, 0.0001);
+        const localT = clamp((loadX - loadNodeA.x) / segDx, 0, 1);
+        this.state.forces[loadIndex].y -= this.params.load * (1 - localT);
+        this.state.forces[loadIndex + 1].y -= this.params.load * localT;
+        this.state.loadPoint = vec(
+          loadNodeA.x * (1 - localT) + loadNodeB.x * localT,
+          loadNodeA.y * (1 - localT) + loadNodeB.y * localT
+        );
+
+        this.state.maxSpring = 0;
+        for (let i = 0; i < count - 1; i += 1) {
+          const a = this.state.nodes[i];
+          const b = this.state.nodes[i + 1];
+          const delta = sub(b, a);
+          const dist = Math.max(length(delta), 0.01);
+          const stretch = dist - this.state.rest[i];
+          const forceMag = this.params.stiffness * stretch;
+          const dir = scale(delta, 1 / dist);
+          const force = scale(dir, forceMag);
+          this.state.forces[i] = add(this.state.forces[i], force);
+          this.state.forces[i + 1] = add(this.state.forces[i + 1], scale(force, -1));
+          this.state.maxSpring = Math.max(this.state.maxSpring, Math.abs(forceMag));
+        }
+
+        for (let i = 0; i < count - 2; i += 1) {
+          const a = this.state.nodes[i];
+          const b = this.state.nodes[i + 2];
+          const delta = sub(b, a);
+          const dist = Math.max(length(delta), 0.01);
+          const stretch = dist - this.state.rest2[i];
+          const forceMag = this.params.braceStiffness * stretch;
+          const dir = scale(delta, 1 / dist);
+          const force = scale(dir, forceMag);
+          this.state.forces[i] = add(this.state.forces[i], force);
+          this.state.forces[i + 2] = add(this.state.forces[i + 2], scale(force, -1));
+          this.state.maxSpring = Math.max(this.state.maxSpring, Math.abs(forceMag));
+        }
+
+        for (let i = 0; i < count; i += 1) {
+          this.state.forces[i].x += -this.params.damping * this.state.vels[i].x;
+          this.state.forces[i].y += -this.params.damping * this.state.vels[i].y;
+        }
+
+        for (let i = 1; i < count - 1; i += 1) {
+          if (this.state.dragIndex === i) continue;
+          const acc = scale(this.state.forces[i], 1 / this.params.mass);
+          this.state.vels[i].x += acc.x * step;
+          this.state.vels[i].y += acc.y * step;
+          this.state.nodes[i].x += this.state.vels[i].x * step;
+          this.state.nodes[i].y += this.state.vels[i].y * step;
+        }
       }
     },
     render(ctx2d, dims) {
@@ -874,6 +1098,17 @@
       });
       ctx2d.stroke();
 
+      ctx2d.strokeStyle = "rgba(90, 143, 123, 0.28)";
+      ctx2d.lineWidth = 1.5;
+      ctx2d.beginPath();
+      for (let i = 0; i < this.state.nodes.length - 2; i += 1) {
+        const a = view.toScreen(this.state.nodes[i]);
+        const b = view.toScreen(this.state.nodes[i + 2]);
+        ctx2d.moveTo(a.x, a.y);
+        ctx2d.lineTo(b.x, b.y);
+      }
+      ctx2d.stroke();
+
       this.state.nodes.forEach((node, index) => {
         const p = view.toScreen(node);
         ctx2d.fillStyle = index === this.state.dragIndex ? "#5a8f7b" : "#1f4e5f";
@@ -882,8 +1117,12 @@
         ctx2d.fill();
       });
 
-      const mid = Math.floor(this.state.nodes.length / 2);
-      drawForceArrow(view, this.state.nodes[mid], this.state.forces[mid], "#c4714c", 0.02, 80);
+      const loadScreen = view.toScreen(this.state.loadPoint);
+      ctx2d.fillStyle = "#c4714c";
+      ctx2d.beginPath();
+      ctx2d.arc(loadScreen.x, loadScreen.y, 6, 0, Math.PI * 2);
+      ctx2d.fill();
+      drawForceArrow(view, this.state.loadPoint, vec(0, -this.params.load), "#c4714c", 0.03, 80);
       return view;
     },
     getData() {
@@ -894,10 +1133,11 @@
       return [
         { label: "Mid span y", value: this.state.nodes[mid].y, unit: "m" },
         { label: "Sag from anchors", value: midSag, unit: "m" },
+        { label: "Load x", value: this.state.loadPoint.x, unit: "m" },
         { label: "Mid acceleration", value: accMid, unit: "m/s^2" },
         { label: "Max spring force", value: this.state.maxSpring, unit: "N" },
-        { label: "Center load", value: this.params.load, unit: "N" },
-        { label: "Node mass", value: this.params.mass, unit: "kg" },
+        { label: "Brace stiffness", value: this.params.braceStiffness, unit: "N/m" },
+        { label: "Load speed", value: this.params.loadSpeed, unit: "m/s" },
       ];
     },
     onPointerDown(info) {
@@ -926,6 +1166,308 @@
     },
     onPointerUp() {
       this.state.dragIndex = null;
+    },
+  };
+
+  const rigidBridgeScenario = {
+    key: "rigid-bridge",
+    label: "Rigid Bridge + Vehicle Load",
+    params: {
+      bridgeMass: 120,
+      supportK: 2200,
+      supportDamping: 140,
+      linearDamping: 14,
+      angularDamping: 90,
+      carMass: 1200,
+      carSpeed: 2,
+      suspensionK: 1800,
+      suspensionDamping: 140,
+      rideHeight: 0.45,
+      autoDrive: true,
+    },
+    controls: [
+      { key: "bridgeMass", label: "Bridge mass", min: 40, max: 360, step: 5, unit: "kg" },
+      { key: "supportK", label: "Support stiffness", min: 800, max: 5000, step: 50, unit: "N/m" },
+      {
+        key: "supportDamping",
+        label: "Support damping",
+        min: 20,
+        max: 420,
+        step: 5,
+        unit: "N*s/m",
+      },
+      { key: "carMass", label: "Car mass", min: 300, max: 2200, step: 25, unit: "kg" },
+      { key: "carSpeed", label: "Car speed", min: 0, max: 6, step: 0.1, unit: "m/s" },
+      {
+        key: "suspensionK",
+        label: "Suspension stiffness",
+        min: 600,
+        max: 4200,
+        step: 50,
+        unit: "N/m",
+      },
+      {
+        key: "suspensionDamping",
+        label: "Suspension damping",
+        min: 20,
+        max: 360,
+        step: 5,
+        unit: "N*s/m",
+      },
+      { key: "rideHeight", label: "Ride height", min: 0.2, max: 0.8, step: 0.02, unit: "m" },
+      { key: "autoDrive", label: "Auto drive", type: "toggle", onLabel: "On", offLabel: "Off" },
+    ],
+    state: {
+      span: 6,
+      baseY: 1.2,
+      y: 1.2,
+      vy: 0,
+      theta: 0,
+      omega: 0,
+      leftForce: 0,
+      rightForce: 0,
+      carLoad: 0,
+      carX: -2.2,
+      carDir: 1,
+      carY: 1.65,
+      carVy: 0,
+      maxSag: 0,
+      draggingCar: false,
+    },
+    reset() {
+      this.state.y = this.state.baseY;
+      this.state.vy = 0;
+      this.state.theta = 0;
+      this.state.omega = 0;
+      this.state.leftForce = 0;
+      this.state.rightForce = 0;
+      this.state.carLoad = 0;
+      this.state.carX = -2.2;
+      this.state.carDir = 1;
+      this.state.carY = this.state.baseY + this.params.rideHeight;
+      this.state.carVy = 0;
+      this.state.maxSag = 0;
+      this.state.draggingCar = false;
+    },
+    update(dt) {
+      const span = this.state.span;
+      const half = span / 2;
+      const substeps = 3;
+      const step = dt / substeps;
+      const g = EARTH_G;
+
+      for (let i = 0; i < substeps; i += 1) {
+        if (this.params.autoDrive && !this.state.draggingCar) {
+          this.state.carX += this.state.carDir * this.params.carSpeed * step;
+          const limit = half - 0.25;
+          if (this.state.carX > limit) {
+            this.state.carX = limit;
+            this.state.carDir = -1;
+          } else if (this.state.carX < -limit) {
+            this.state.carX = -limit;
+            this.state.carDir = 1;
+          }
+        }
+
+        const sinT = Math.sin(this.state.theta);
+        const cosT = Math.cos(this.state.theta);
+        const xLeft = -half;
+        const xRight = half;
+        const yLeft = this.state.y + xLeft * sinT;
+        const yRight = this.state.y + xRight * sinT;
+        const vyLeft = this.state.vy + xLeft * cosT * this.state.omega;
+        const vyRight = this.state.vy + xRight * cosT * this.state.omega;
+
+        const leftDeflection = yLeft - this.state.baseY;
+        const rightDeflection = yRight - this.state.baseY;
+        const leftForce =
+          -this.params.supportK * leftDeflection - this.params.supportDamping * vyLeft;
+        const rightForce =
+          -this.params.supportK * rightDeflection - this.params.supportDamping * vyRight;
+
+        this.state.carX = clamp(this.state.carX, -half + 0.25, half - 0.25);
+        const bridgeYAtCar = this.state.y + this.state.carX * sinT;
+        const bridgeVyAtCar = this.state.vy + this.state.carX * cosT * this.state.omega;
+
+        const suspensionDeflection = this.state.carY - (bridgeYAtCar + this.params.rideHeight);
+        const suspensionRelVel = this.state.carVy - bridgeVyAtCar;
+        const suspensionForceOnCar =
+          -this.params.suspensionK * suspensionDeflection -
+          this.params.suspensionDamping * suspensionRelVel;
+
+        const carAy = (suspensionForceOnCar - this.params.carMass * g) / this.params.carMass;
+        this.state.carVy += carAy * step;
+        this.state.carY += this.state.carVy * step;
+
+        const minCarY = bridgeYAtCar + this.params.rideHeight * 0.35;
+        if (this.state.carY < minCarY) {
+          this.state.carY = minCarY;
+          if (this.state.carVy < bridgeVyAtCar) {
+            this.state.carVy = bridgeVyAtCar;
+          }
+        }
+
+        const carLoad = -suspensionForceOnCar;
+        const totalVerticalForce =
+          leftForce +
+          rightForce +
+          carLoad -
+          this.params.bridgeMass * g -
+          this.params.linearDamping * this.state.vy;
+        const inertia = (this.params.bridgeMass * span * span) / 12;
+        const torque =
+          xLeft * leftForce +
+          xRight * rightForce +
+          this.state.carX * carLoad -
+          this.params.angularDamping * this.state.omega;
+
+        const ay = totalVerticalForce / this.params.bridgeMass;
+        const alpha = torque / inertia;
+        this.state.vy += ay * step;
+        this.state.y += this.state.vy * step;
+        this.state.omega += alpha * step;
+        this.state.theta += this.state.omega * step;
+        this.state.theta = clamp(this.state.theta, -0.35, 0.35);
+        if (Math.abs(this.state.theta) >= 0.349) {
+          this.state.omega *= 0.7;
+        }
+
+        this.state.leftForce = leftForce;
+        this.state.rightForce = rightForce;
+        this.state.carLoad = carLoad;
+        this.state.maxSag = Math.max(this.state.maxSag, Math.max(0, this.state.baseY - this.state.y));
+      }
+    },
+    render(ctx2d, dims) {
+      const view = makeView(dims.x + dims.width * 0.5, dims.y + dims.height * 0.72, 72);
+      drawGrid(ctx2d, view, 0.5, "rgba(31, 44, 51, 0.05)");
+
+      const span = this.state.span;
+      const half = span / 2;
+      const sinT = Math.sin(this.state.theta);
+      const cosT = Math.cos(this.state.theta);
+
+      const groundY = -0.2;
+      const leftBase = { x: -half, y: groundY };
+      const rightBase = { x: half, y: groundY };
+      const leftAnchor = { x: -half, y: this.state.baseY };
+      const rightAnchor = { x: half, y: this.state.baseY };
+      const leftDeck = { x: -half, y: this.state.y - half * sinT };
+      const rightDeck = { x: half, y: this.state.y + half * sinT };
+
+      const groundStart = view.toScreen({ x: -4.6, y: groundY });
+      const groundEnd = view.toScreen({ x: 4.6, y: groundY });
+      ctx2d.strokeStyle = "rgba(31, 44, 51, 0.35)";
+      ctx2d.lineWidth = 2;
+      ctx2d.beginPath();
+      ctx2d.moveTo(groundStart.x, groundStart.y);
+      ctx2d.lineTo(groundEnd.x, groundEnd.y);
+      ctx2d.stroke();
+
+      [leftBase, rightBase].forEach((base) => {
+        const b = view.toScreen(base);
+        ctx2d.fillStyle = "rgba(31, 44, 51, 0.7)";
+        ctx2d.fillRect(b.x - 8, b.y - 6, 16, 6);
+      });
+
+      [leftAnchor, rightAnchor].forEach((anchor, idx) => {
+        const base = idx === 0 ? leftBase : rightBase;
+        const p1 = view.toScreen(base);
+        const p2 = view.toScreen(anchor);
+        ctx2d.strokeStyle = "rgba(31, 44, 51, 0.22)";
+        ctx2d.lineWidth = 3;
+        ctx2d.beginPath();
+        ctx2d.moveTo(p1.x, p1.y);
+        ctx2d.lineTo(p2.x, p2.y);
+        ctx2d.stroke();
+      });
+
+      drawSpring(ctx2d, view.toScreen(leftAnchor), view.toScreen(leftDeck), 6, 5);
+      drawSpring(ctx2d, view.toScreen(rightAnchor), view.toScreen(rightDeck), 6, 5);
+
+      const stress = clamp(
+        (Math.abs(this.state.leftForce) + Math.abs(this.state.rightForce) + Math.abs(this.state.carLoad)) /
+          9000,
+        0,
+        1
+      );
+      const red = Math.round(31 + (196 - 31) * stress);
+      const green = Math.round(78 + (60 - 78) * stress);
+      const blue = Math.round(95 + (48 - 95) * stress);
+      ctx2d.strokeStyle = `rgb(${red}, ${green}, ${blue})`;
+      ctx2d.lineWidth = 16;
+      ctx2d.lineCap = "round";
+      ctx2d.beginPath();
+      const d1 = view.toScreen(leftDeck);
+      const d2 = view.toScreen(rightDeck);
+      ctx2d.moveTo(d1.x, d1.y);
+      ctx2d.lineTo(d2.x, d2.y);
+      ctx2d.stroke();
+
+      const contact = { x: this.state.carX, y: this.state.y + this.state.carX * sinT };
+      const wheelOffset = { x: -sinT * 0.13, y: cosT * 0.13 };
+      const wheel = add(contact, wheelOffset);
+      const body = { x: this.state.carX, y: this.state.carY };
+
+      const wheelScreen = view.toScreen(wheel);
+      ctx2d.fillStyle = "#1f2c33";
+      ctx2d.beginPath();
+      ctx2d.arc(wheelScreen.x, wheelScreen.y, 10, 0, Math.PI * 2);
+      ctx2d.fill();
+
+      const bodyScreen = view.toScreen(body);
+      ctx2d.save();
+      ctx2d.translate(bodyScreen.x, bodyScreen.y);
+      ctx2d.rotate(-this.state.theta);
+      ctx2d.fillStyle = "#c4714c";
+      ctx2d.fillRect(-18, -8, 36, 16);
+      ctx2d.fillStyle = "rgba(255, 255, 255, 0.65)";
+      ctx2d.fillRect(-10, -5, 20, 6);
+      ctx2d.restore();
+
+      drawForceArrow(view, leftDeck, { x: 0, y: this.state.leftForce }, "#5a8f7b", 0.015, 70);
+      drawForceArrow(view, rightDeck, { x: 0, y: this.state.rightForce }, "#5a8f7b", 0.015, 70);
+      drawForceArrow(view, contact, { x: 0, y: this.state.carLoad }, "#c4714c", 0.02, 70);
+
+      return view;
+    },
+    getData() {
+      const pitchDeg = (this.state.theta * 180) / Math.PI;
+      const signedSpeed = this.params.autoDrive
+        ? this.params.carSpeed * this.state.carDir
+        : this.state.carDir * this.params.carSpeed;
+      return [
+        { label: "Deck sag", value: this.state.baseY - this.state.y, unit: "m" },
+        { label: "Max sag", value: this.state.maxSag, unit: "m" },
+        { label: "Deck pitch", value: pitchDeg, unit: "deg" },
+        { label: "Car x", value: this.state.carX, unit: "m" },
+        { label: "Car speed", value: signedSpeed, unit: "m/s" },
+        { label: "Car load", value: this.state.carLoad, unit: "N" },
+        { label: "Left support", value: this.state.leftForce, unit: "N" },
+        { label: "Right support", value: this.state.rightForce, unit: "N" },
+      ];
+    },
+    onPointerDown(info) {
+      const body = { x: this.state.carX, y: this.state.carY };
+      if (length(sub(info.world, body)) < 0.45) {
+        this.state.draggingCar = true;
+      }
+    },
+    onPointerMove(info) {
+      if (!this.state.draggingCar) return;
+      const span = this.state.span;
+      const half = span / 2;
+      const axis = vec(Math.cos(this.state.theta), Math.sin(this.state.theta));
+      const center = vec(0, this.state.y);
+      const localX = dot(sub(info.world, center), axis);
+      this.state.carX = clamp(localX, -half + 0.25, half - 0.25);
+      const bridgeYAtCar = this.state.y + this.state.carX * Math.sin(this.state.theta);
+      const bridgeVyAtCar = this.state.vy + this.state.carX * Math.cos(this.state.theta) * this.state.omega;
+      this.state.carY = bridgeYAtCar + this.params.rideHeight;
+      this.state.carVy = bridgeVyAtCar;
+    },
+    onPointerUp() {
+      this.state.draggingCar = false;
     },
   };
 
@@ -1093,6 +1635,11 @@
     key: "bridge",
     label: "Spring Bridge",
     create: () => createScenarioInstance(bridgeScenario),
+  });
+  registerExperiment("mechanics", {
+    key: "rigid-bridge",
+    label: "Rigid Bridge + Vehicle Load",
+    create: () => createScenarioInstance(rigidBridgeScenario),
   });
 
   registerExperiment("collision", {

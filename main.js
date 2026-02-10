@@ -21,6 +21,7 @@ let width = 0;
 let height = 0;
 let running = true;
 let lastTime = performance.now();
+let fixedAccumulator = 0;
 let dataRowEls = { primary: [], compare: [] };
 let activeViewState = [];
 let primaryExperiment = null;
@@ -39,6 +40,9 @@ const SIM_RIGHT_PADDING = 24;
 const SIM_MIN_WIDTH = 280;
 const ZOOM_MIN = 0.5;
 const ZOOM_MAX = 2.5;
+const FIXED_DT = 1 / 60;
+const MAX_ACCUMULATED_DT = 0.12;
+const MAX_STEPS_PER_FRAME = 6;
 const simRect = { x: 0, y: 0, width: 0, height: 0 };
 
 function resizeCanvas() {
@@ -338,17 +342,17 @@ function massToRadius(mass) {
 
 function resolveElasticCollision(p1, v1, m1, p2, v2, m2, restitution) {
   const normal = normalize(sub(p2, p1));
-  const relativeVel = sub(v1, v2);
+  const relativeVel = sub(v2, v1);
   const velAlongNormal = dot(relativeVel, normal);
   if (velAlongNormal > 0) {
     return;
   }
   const impulseMag = (-(1 + restitution) * velAlongNormal) / (1 / m1 + 1 / m2);
   const impulse = scale(normal, impulseMag);
-  v1.x += impulse.x / m1;
-  v1.y += impulse.y / m1;
-  v2.x -= impulse.x / m2;
-  v2.y -= impulse.y / m2;
+  v1.x -= impulse.x / m1;
+  v1.y -= impulse.y / m1;
+  v2.x += impulse.x / m2;
+  v2.y += impulse.y / m2;
 }
 
 const experimentRegistry = {
@@ -880,6 +884,8 @@ if (resetViewBtn) {
 toggleBtn.addEventListener("click", () => {
   running = !running;
   toggleBtn.textContent = running ? "Pause" : "Resume";
+  lastTime = performance.now();
+  fixedAccumulator = 0;
 });
 
 resetBtn.addEventListener("click", () => {
@@ -1016,11 +1022,22 @@ window.addEventListener("pointerup", (evt) => {
 });
 
 function frame(now) {
-  const dt = Math.min((now - lastTime) / 1000, 0.033);
+  const dt = Math.min((now - lastTime) / 1000, MAX_ACCUMULATED_DT);
   lastTime = now;
   const layout = getActiveLayout();
   if (running) {
-    layout.forEach((entry) => entry.instance.update(dt));
+    fixedAccumulator = Math.min(fixedAccumulator + dt, MAX_ACCUMULATED_DT);
+    let steps = 0;
+    while (fixedAccumulator >= FIXED_DT && steps < MAX_STEPS_PER_FRAME) {
+      layout.forEach((entry) => entry.instance.update(FIXED_DT));
+      fixedAccumulator -= FIXED_DT;
+      steps += 1;
+    }
+    if (steps === MAX_STEPS_PER_FRAME && fixedAccumulator >= FIXED_DT) {
+      fixedAccumulator = 0;
+    }
+  } else {
+    fixedAccumulator = 0;
   }
   ctx.clearRect(0, 0, width, height);
   activeViewState = layout.map((entry) => {
